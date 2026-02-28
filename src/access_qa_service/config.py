@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     # Argilla settings
     argilla_url: str = ""
     argilla_api_key: str = ""
-    argilla_dataset: str = "access-qa"
+    argilla_dataset: str = "qa-review"
 
     # Admin auth
     admin_token: str = ""

@@ -1,13 +1,18 @@
 """Sync Q&A pairs from Argilla to the vector store.
 
-Argilla is used for human review and approval of Q&A pairs.
-This module syncs approved pairs to pgvector for RAG retrieval.
+Reads all records from the live qa-review dataset (managed by
+access-qa-extraction's entity-replace pattern) and loads them into pgvector.
+Records in the archive dataset (qa-review-archive-superseded) are never read.
+
+If a reviewer has edited a record's question or answer, the edited version
+is preferred over the original.
 """
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from .citation_registry import CitationRegistry
 from .config import settings
@@ -17,6 +22,7 @@ from .vectorstore import QAVectorStore
 # Argilla is optional - only import when needed
 try:
     import argilla as rg
+
     ARGILLA_AVAILABLE = True
 except ImportError:
     rg = None
@@ -24,13 +30,67 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Pattern to extract citations from answers
+# Pattern to extract citations from answers: <<SRC:domain:entity_id>>
 CITATION_PATTERN = re.compile(r"<<SRC:([^:>]+):([^>]+)>>")
+
+# Must match access-qa-extraction's ArgillaClient constants
+WORKSPACE_NAME = "default"
 
 
 def extract_citations(text: str) -> list[tuple[str, str]]:
     """Extract (domain, entity_id) tuples from citation markers."""
     return CITATION_PATTERN.findall(text)
+
+
+def parse_source_ref(source_ref: str) -> tuple[str, str] | None:
+    """Parse a source_ref like 'mcp://compute-resources/resources/delta' into (domain, entity_id).
+
+    Returns None if the source_ref can't be parsed.
+    """
+    if not source_ref or not source_ref.startswith("mcp://"):
+        return None
+    try:
+        parsed = urlparse(source_ref)
+        domain = parsed.hostname  # e.g., "compute-resources"
+        path_parts = [p for p in parsed.path.split("/") if p]
+        entity_id = path_parts[-1] if path_parts else None
+        if domain and entity_id:
+            return (domain, entity_id)
+    except Exception:
+        pass
+    return None
+
+
+def _get_edited_values(record) -> tuple[str | None, str | None]:
+    """Extract edited question/answer from reviewer responses, if any.
+
+    Returns (edited_question, edited_answer) — either may be None.
+    """
+    if not hasattr(record, "responses") or not record.responses:
+        return None, None
+
+    edited_question = None
+    edited_answer = None
+
+    for response in record.responses:
+        if not hasattr(response, "status") or response.status != "submitted":
+            continue
+        values = getattr(response, "values", None) or {}
+
+        for field_name, target in [("edited_question", "question"), ("edited_answer", "answer")]:
+            val = values.get(field_name)
+            if val is None:
+                continue
+            # Handle both {value: "text"} and plain "text" response formats
+            if isinstance(val, dict):
+                val = val.get("value")
+            if val and isinstance(val, str) and val.strip():
+                if target == "question":
+                    edited_question = val.strip()
+                else:
+                    edited_answer = val.strip()
+
+    return edited_question, edited_answer
 
 
 async def sync_from_argilla(
@@ -40,7 +100,15 @@ async def sync_from_argilla(
     argilla_api_key: str | None = None,
     dataset_name: str | None = None,
 ) -> dict[str, Any]:
-    """Sync approved Q&A pairs from Argilla to pgvector.
+    """Sync Q&A pairs from the Argilla live dataset to pgvector.
+
+    Reads all records from the qa-review dataset. The archive dataset
+    (qa-review-archive-superseded) is never touched — it holds superseded
+    records that were replaced by entity-replace extraction runs.
+
+    Domain and entity_id are extracted from citation markers in the answer
+    text (<<SRC:domain:entity_id>>). Falls back to parsing source_ref
+    metadata if no citations are present.
 
     Args:
         vectorstore: QAVectorStore instance
@@ -57,120 +125,134 @@ async def sync_from_argilla(
 
     url = argilla_url or settings.argilla_url
     api_key = argilla_api_key or settings.argilla_api_key
-    dataset = dataset_name or settings.argilla_dataset
+    ds_name = dataset_name or settings.argilla_dataset
 
     if not url or not api_key:
         raise ValueError("Argilla URL and API key are required")
 
-    logger.info(f"Connecting to Argilla at {url}...")
+    logger.info("Connecting to Argilla at %s...", url)
 
-    # Initialize Argilla client
-    rg.init(api_url=url, api_key=api_key)
+    # Argilla v2 client
+    client = rg.Argilla(api_url=url, api_key=api_key)
 
-    logger.info(f"Fetching dataset: {dataset}")
+    logger.info("Fetching dataset '%s' (workspace: %s)", ds_name, WORKSPACE_NAME)
 
     try:
-        # Load the dataset
-        ds = rg.load(dataset)
+        dataset = client.datasets(name=ds_name, workspace=WORKSPACE_NAME)
+        if dataset is None:
+            raise ValueError(f"Dataset '{ds_name}' not found in workspace '{WORKSPACE_NAME}'")
     except Exception as e:
-        logger.error(f"Failed to load Argilla dataset: {e}")
+        logger.error("Failed to load Argilla dataset: %s", e)
         raise
-
-    # Filter for approved records
-    # Note: The exact filter depends on your Argilla schema
-    # Common patterns:
-    # - status == "approved" or "validated"
-    # - annotation field with "approved" label
-    # - suggestion.score > threshold
 
     qa_pairs: list[QAPair] = []
     citations_to_load: list[dict[str, str]] = []
     errors: list[str] = []
+    skipped = 0
 
-    for record in ds:
+    for record in dataset.records(with_responses=True):
         try:
-            # Extract Q&A from record
-            # Adjust field names based on your Argilla dataset schema
-            question = None
-            answer = None
-            domain = None
-            entity_id = None
-            argilla_id = str(record.id) if hasattr(record, "id") else None
+            record_id = str(record.id) if hasattr(record, "id") else "unknown"
 
-            # Try common field patterns
-            if hasattr(record, "inputs"):
-                question = record.inputs.get("question") or record.inputs.get("text")
-            if hasattr(record, "responses"):
-                # Get the first response (or approved response)
-                for response in record.responses:
-                    if hasattr(response, "values"):
-                        answer = response.values.get("answer") or response.values.get("response")
-                        break
-
-            # Alternative: fields directly on record
-            if not question and hasattr(record, "question"):
-                question = record.question
-            if not answer and hasattr(record, "answer"):
-                answer = record.answer
-
-            # Extract metadata
-            if hasattr(record, "metadata"):
-                metadata = record.metadata or {}
-                domain = metadata.get("domain", "unknown")
-                entity_id = metadata.get("entity_id", "unknown")
+            # Read fields from the record (Argilla v2 stores data in record.fields)
+            fields = record.fields or {}
+            question = fields.get("question")
+            answer = fields.get("answer")
 
             if not question or not answer:
-                errors.append(f"Record {argilla_id}: Missing question or answer")
+                errors.append(f"Record {record_id}: Missing question or answer")
+                skipped += 1
                 continue
 
-            # Extract citations from answer
+            # Prefer edited versions if a reviewer made changes
+            edited_q, edited_a = _get_edited_values(record)
+            if edited_q:
+                question = edited_q
+            if edited_a:
+                answer = edited_a
+
+            # Extract domain and entity_id from citation markers in the answer
             citations = extract_citations(answer)
-            if not citations:
-                # Use metadata-derived citation if no inline citations
-                if domain and entity_id:
-                    citations = [(domain, entity_id)]
+            domain = None
+            entity_id = None
 
-            # Use first citation for domain/entity_id if not in metadata
-            if citations and (not domain or domain == "unknown"):
+            if citations:
                 domain, entity_id = citations[0]
+            else:
+                # Fall back to parsing source_ref from metadata
+                metadata = record.metadata or {}
+                source_ref = metadata.get("source_ref", "")
+                parsed = parse_source_ref(source_ref)
+                if parsed:
+                    domain, entity_id = parsed
+                else:
+                    # Last resort: use metadata domain directly
+                    domain = metadata.get("domain", "unknown")
+                    entity_id = source_ref or "unknown"
 
-            # Create QA pair
+            # Build metadata dict for the QA service
+            record_metadata = record.metadata or {}
+            qa_metadata = {
+                "source": "argilla",
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+                "source_ref": record_metadata.get("source_ref", ""),
+                "source_type": record_metadata.get("source_type", ""),
+                "extraction_domain": record_metadata.get("domain", ""),
+            }
+
+            # Include judge scores if available
+            for score_field in (
+                "faithfulness_score",
+                "relevance_score",
+                "completeness_score",
+                "confidence_score",
+            ):
+                if score_field in record_metadata:
+                    qa_metadata[score_field] = record_metadata[score_field]
+
             qa_pair = QAPair(
                 question=question,
                 answer=answer,
                 domain=domain or "unknown",
                 entity_id=entity_id or "unknown",
-                metadata={"source": "argilla", "synced_at": datetime.utcnow().isoformat()},
-                argilla_id=argilla_id,
+                metadata=qa_metadata,
+                argilla_id=record_id,
             )
             qa_pairs.append(qa_pair)
 
-            # Collect citations for registry
+            # Collect all citations for the registry
             for d, e in citations:
                 citations_to_load.append({"domain": d, "entity_id": e})
 
         except Exception as e:
             errors.append(f"Record processing error: {e}")
 
-    logger.info(f"Found {len(qa_pairs)} Q&A pairs to sync")
+    logger.info("Found %d Q&A pairs to sync (%d skipped)", len(qa_pairs), skipped)
 
     # Bulk load Q&A pairs to vectorstore
-    loaded, skipped, load_errors = await vectorstore.bulk_load(qa_pairs)
+    loaded, load_skipped, load_errors = await vectorstore.bulk_load(qa_pairs)
+    skipped += load_skipped
     errors.extend(load_errors)
 
     # Rebuild HNSW index after bulk load
     await vectorstore.ensure_hnsw_index()
 
     # Load citations to registry
-    unique_citations = list({(c["domain"], c["entity_id"]): c for c in citations_to_load}.values())
+    unique_citations = list(
+        {(c["domain"], c["entity_id"]): c for c in citations_to_load}.values()
+    )
     citation_count = await citation_registry.bulk_load(unique_citations, clear_existing=True)
+
+    logger.info(
+        "Sync complete: %d loaded, %d citations, %d errors", loaded, citation_count, len(errors)
+    )
 
     return {
         "synced": loaded,
         "skipped": skipped,
         "citations_loaded": citation_count,
         "errors": errors,
-        "last_sync": datetime.utcnow().isoformat(),
+        "last_sync": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -247,7 +329,9 @@ async def sync_from_jsonl(
     await vectorstore.ensure_hnsw_index()
 
     # Load citations
-    unique_citations = list({(c["domain"], c["entity_id"]): c for c in citations_to_load}.values())
+    unique_citations = list(
+        {(c["domain"], c["entity_id"]): c for c in citations_to_load}.values()
+    )
     citation_count = await citation_registry.bulk_load(unique_citations, clear_existing=True)
 
     return {

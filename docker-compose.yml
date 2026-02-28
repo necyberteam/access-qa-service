@@ -39,6 +39,9 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/qa_service
       REDIS_URL: redis://redis:6379/0
+      ARGILLA_URL: http://host.docker.internal:6900
+      ARGILLA_API_KEY: argilla.apikey
+      ARGILLA_DATASET: qa-review
       DEBUG: "true"
     volumes:
       - ./src:/app/src:ro  # Mount source for development

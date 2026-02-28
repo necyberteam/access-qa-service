@@ -1,7 +1,7 @@
 """Admin routes for bulk operations and sync."""
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
@@ -54,12 +54,12 @@ async def trigger_sync() -> SyncResponse:
 
     try:
         result = await sync_from_argilla(vectorstore, citation_registry)
-        _last_sync = datetime.utcnow()
+        _last_sync = datetime.now(timezone.utc)
 
         return SyncResponse(
             synced=result["synced"],
             skipped=result["skipped"],
-            deleted=0,  # Not tracking deletions yet
+            citations_loaded=result.get("citations_loaded", 0),
             errors=result["errors"],
         )
     except ValueError as e:

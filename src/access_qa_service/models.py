@@ -86,7 +86,7 @@ class SyncResponse(BaseModel):
 
     synced: int
     skipped: int
-    deleted: int
+    citations_loaded: int
     errors: list[str]
 
 
