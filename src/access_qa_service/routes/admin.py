@@ -153,6 +153,22 @@ async def get_stats() -> StatsResponse:
     )
 
 
+@router.post("/reset", dependencies=[Depends(verify_admin_token)])
+async def reset_store() -> dict:
+    """Delete all Q&A pairs and rebuild the HNSW index.
+
+    Use this before a clean bake-off run to ensure no stale data.
+    """
+    vectorstore = get_vectorstore()
+    citation_registry = get_citation_registry()
+
+    count = await vectorstore.truncate_all()
+    await vectorstore.ensure_hnsw_index()
+    await citation_registry.bulk_load([], clear_existing=True)
+
+    return {"deleted": count, "status": "reset complete"}
+
+
 @router.post("/clear-cache", dependencies=[Depends(verify_admin_token)])
 async def clear_cache() -> dict:
     """Clear the query cache."""

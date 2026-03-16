@@ -314,6 +314,21 @@ class QAVectorStore:
 
         return loaded, skipped, errors
 
+    async def truncate_all(self) -> int:
+        """Delete all Q&A pairs from the store. Returns count of deleted pairs."""
+        if not self._pool:
+            raise RuntimeError("Not connected to database")
+
+        async with self._pool.acquire() as conn:
+            count = await conn.fetchval("SELECT COUNT(*) FROM qa_pairs")
+            await conn.execute("TRUNCATE TABLE qa_pairs")
+
+        self._query_cache.clear()
+        self._cache_hits = 0
+        self._cache_misses = 0
+        logger.info("Truncated qa_pairs table (%d rows removed)", count)
+        return count
+
     async def delete_by_domain(self, domain: str) -> int:
         """Delete all Q&A pairs for a domain."""
         if not self._pool:
